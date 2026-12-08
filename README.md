@@ -72,15 +72,15 @@ Open the SteamVR menu and pick the "UTK" icon in the bottom bar:
 
 1. The panel shows the tracker service and each tracker's state (ready, syncing the map, map
    needed, …), battery, update rate and latency.
-2. Click "Start calibration", or press A while the menu is closed.
+2. Click "Start calibration".
 3. Hold any controller firmly together with any tracker and draw large figure eights while
    turning your wrist. The pair is detected automatically; about 25 s of good motion with enough
    rotation is needed.
 4. If the fit is within 20 mm and 3°, it is saved to `~/.config/utk-steamvr/calibration.json` and
    the driver applies it within a second; otherwise you are asked to try again.
 
-With the menu closed: A starts, Y shows the current calibration, B cancels. While the menu is open
-SteamVR keeps controller buttons to itself, so use the laser pointer there.
+Everything happens in the menu tab, with the laser pointer: no overlay appears outside the menu, and
+no controller buttons are bound, so games keep all their buttons.
 
 Recalibrate after rebuilding the map, or after the headset's guardian/boundary has been reset or
 re-centred.

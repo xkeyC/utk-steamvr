@@ -211,10 +211,11 @@ pub fn install() -> Result<()> {
         }
     }
     let exe = std::env::current_exe()?.canonicalize()?;
-    let actions = crate::input::write_manifest()?;
+    // Controller bindings of older versions: SteamVR applied them globally, so they are gone.
+    std::fs::remove_dir_all(crate::data_dir().join("input")).ok();
     // The dashboard app renders the icon there whenever it starts.
     let icon = crate::data_dir().join("icon.png");
-    let manifest = crate::dashboard::write_vrmanifest(&exe, &actions, Some(&icon))?;
+    let manifest = crate::dashboard::write_vrmanifest(&exe, Some(&icon))?;
     apply(&plan(&driver_dir, &manifest, true)?)?;
     println!("SteamVR driver: {}", driver_dir.display());
     println!("SteamVR menu app: {}", manifest.display());

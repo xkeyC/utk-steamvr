@@ -49,11 +49,11 @@ curl -fsSL https://github.com/xkeyC/utk-steamvr/releases/latest/download/install
 打开 SteamVR 菜单，点底栏的「UTK」图标：
 
 1. 面板显示追踪器服务状态和每个追踪器的同步状态（就绪、同步地图、需要建图等）、电量、频率、延迟。
-2. 点「Start calibration」，或在菜单关闭时按 A。
+2. 点「Start calibration」。
 3. 把任意一个手柄和任意一个追踪器紧握在一起，画大的 8 字，同时转动手腕。程序自动识别是哪一对；需要约 25 秒的有效运动和足够的旋转。
 4. 误差在 20 mm、3° 以内就保存到 `~/.config/utk-steamvr/calibration.json`，驱动 1 秒内生效；否则提示重画。
 
-菜单关闭时：A 开始，Y 查看当前校准，B 取消。菜单打开时 SteamVR 不把手柄按键交给其他程序，只能用激光笔点。
+校准只在菜单的这个标签页里进行，用激光笔点按钮。菜单外不会出现叠加层，也不绑定任何手柄按键，不会抢游戏的按键。
 
 重新建图、头显重新设定边界或重新定位后，需要重新校准。
 

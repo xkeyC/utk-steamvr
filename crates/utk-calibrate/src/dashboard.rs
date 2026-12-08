@@ -121,7 +121,6 @@ impl Dashboard {
 /// that SteamVR starts on its own (`--dashboard`), so the calibration lives in the SteamVR menu.
 pub fn write_vrmanifest(
     binary: &std::path::Path,
-    actions: &std::path::Path,
     icon: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf> {
     let manifest = binary.with_file_name("utk-calibrate.vrmanifest");
@@ -133,7 +132,6 @@ pub fn write_vrmanifest(
             "binary_path_linux": binary,
             "arguments": "--dashboard",
             "is_dashboard_overlay": true,
-            "action_manifest_path": actions,
             "image_path": icon,
             "strings": { "en_us": { "name": "UTK Calibration", "description": "Calibrate VIVE Ultimate Trackers" } }
         }]
@@ -146,10 +144,9 @@ pub fn write_vrmanifest(
 pub fn register(
     apps: &mut ovr_overlay::applications::ApplicationsManager,
     binary: &std::path::Path,
-    actions: &std::path::Path,
     icon: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf> {
-    let manifest = write_vrmanifest(binary, actions, icon)?;
+    let manifest = write_vrmanifest(binary, icon)?;
     apps.add_application_manifest(&manifest, false)
         .map_err(|e| anyhow!("AddApplicationManifest: {e}"))?;
     apps.set_application_auto_launch(crate::APP_KEY, true)

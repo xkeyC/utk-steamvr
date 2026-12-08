@@ -21,4 +21,4 @@ nix = { version = "0.31", features = ["time"] }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-ovr_overlay = { git = "https://github.com/galister/ovr_overlay_oyasumi", rev = "3b7d24cee24aa2b1ad7dffc5d5c8568508049bdd", default-features = false, features = ["ovr_applications", "ovr_input", "ovr_system"] }
+ovr_overlay = { git = "https://github.com/galister/ovr_overlay_oyasumi", rev = "3b7d24cee24aa2b1ad7dffc5d5c8568508049bdd", default-features = false, features = ["ovr_applications", "ovr_system"] }

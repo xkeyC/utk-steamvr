@@ -1,12 +1,14 @@
 //! `utk-calibrate`: in-VR calibration of VIVE Ultimate Trackers against SteamVR.
 //!
 //! Lives in the SteamVR menu as a dashboard tab (SteamVR starts it with `--dashboard` once
-//! `--install` (offline, SteamVR closed) or `--register` (SteamVR running) has been run). Press "Start calibration" there (or A), then hold
+//! `--install` (offline, SteamVR closed) or `--register` (SteamVR running) has been run). Press "Start calibration" there, then hold
 //! any controller and any tracker firmly together and draw figure eights: the pair is detected
 //! from the motion, data is collected until there is enough rotation, the transform is solved and
 //! written to `~/.config/utk-steamvr/calibration.json`, which the SteamVR driver reloads on its
-//! own. While calibrating, a panel floats in front of the user; B cancels. Y shows the current
-//! calibration.
+//! own. Everything happens in that tab; there is no overlay outside the SteamVR menu.
+//!
+//! No controller buttons are bound: a dashboard app stays resident, so SteamVR would deliver its
+//! bindings everywhere (A would start a calibration in the middle of a game).
 //!
 //! Trackers are read back from SteamVR (the utk driver's devices) and mapped to the tracker map
 //! frame with the calibration that was active when the run started; the driver's status file
@@ -17,7 +19,6 @@
 
 mod dashboard;
 mod gl;
-mod input;
 mod log;
 mod setup;
 mod status;
@@ -29,7 +30,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use ovr_overlay::errors::InitError;
 use ovr_overlay::overlay::OverlayHandle;
-use ovr_overlay::pose::Matrix3x4;
 use ovr_overlay::sys::{
     ETrackedControllerRole, ETrackedDeviceClass, ETrackedDeviceProperty, ETrackingResult,
     ETrackingUniverseOrigin, EVRApplicationType,
@@ -40,7 +40,6 @@ use utk_calib::{Detection, Progress, Recording, Sample, Solution};
 pub const APP_KEY: &str = "utk.calibrate";
 const PANEL_PX: (u32, u32) = (800, 560);
 const ICON_PX: u32 = 256;
-const PANEL_WIDTH_M: f32 = 0.55;
 /// egui zoom; screen size and pointer positions are given in points (pixels / this).
 const PIXELS_PER_POINT: f32 = 1.6;
 /// Controller sampling rate; the UI is redrawn every third sample.
@@ -73,7 +72,7 @@ impl Phase {
     }
 }
 
-/// What the user asked for this frame, from controller buttons or panel clicks.
+/// What the user asked for this frame, from clicks in the menu tab.
 #[derive(Debug, Default, Clone, Copy)]
 struct Command {
     start: bool,
@@ -205,33 +204,6 @@ fn matrix_to_quat(m: &[[f32; 4]; 3]) -> [f64; 4] {
     q.map(|v| v / n)
 }
 
-/// Panel pose: `dist` meters in front of the head (horizontal), slightly below eye level, facing it.
-fn panel_transform(hmd: &[[f32; 4]; 3], dist: f32) -> Matrix3x4 {
-    let pos = [hmd[0][3], hmd[1][3], hmd[2][3]];
-    // HMD looks along -Z; flatten to the horizontal plane.
-    let (fx, fz) = (-hmd[0][2], -hmd[2][2]);
-    let n = (fx * fx + fz * fz).sqrt().max(1e-3);
-    let (fx, fz) = (fx / n, fz / n);
-    let center = [pos[0] + fx * dist, pos[1] - 0.15, pos[2] + fz * dist];
-    // Overlay faces +Z; make its +Z point back to the user: z = -forward, x = up × z.
-    let z = [-fx, 0.0, -fz];
-    let x = [z[2], 0.0, -z[0]];
-    Matrix3x4([
-        [x[0], 0.0, z[0], center[0]],
-        [x[1], 1.0, z[1], center[1]],
-        [x[2], 0.0, z[2], center[2]],
-    ])
-}
-
-/// Angle between the head's horizontal forward direction and the direction to the panel.
-fn off_axis_deg(hmd: &[[f32; 4]; 3], panel: &Matrix3x4) -> f32 {
-    let (fx, fz) = (-hmd[0][2], -hmd[2][2]);
-    let (dx, dz) = (panel.0[0][3] - hmd[0][3], panel.0[2][3] - hmd[2][3]);
-    let dot =
-        (fx * dx + fz * dz) / ((fx * fx + fz * fz).sqrt() * (dx * dx + dz * dz).sqrt()).max(1e-6);
-    dot.clamp(-1.0, 1.0).acos().to_degrees()
-}
-
 /// Calibration as a transform: p_steamvr = R(rot) · p_map + trans, rot as (x, y, z, w).
 #[derive(Debug, Clone, Copy)]
 struct Xform {
@@ -338,14 +310,8 @@ fn main() -> Result<()> {
 
     if register {
         let exe = std::env::current_exe()?.canonicalize()?;
-        let actions = input::write_manifest()?;
         let icon = gl::Gl::new().and_then(|gl| write_icon(&gl)).ok();
-        let manifest = dashboard::register(
-            &mut ctx.applications_mngr(),
-            &exe,
-            &actions,
-            icon.as_deref(),
-        )?;
+        let manifest = dashboard::register(&mut ctx.applications_mngr(), &exe, icon.as_deref())?;
         println!(
             "registered {} ({APP_KEY}); SteamVR starts it with the menu from now on",
             manifest.display()
@@ -355,8 +321,6 @@ fn main() -> Result<()> {
 
     let mut overlays = ctx.overlay_mngr();
     let mut system = ctx.system_mngr();
-    let mut input_mngr = ctx.input_mngr();
-    let buttons = input::Buttons::new(&mut input_mngr)?;
 
     let gl = gl::Gl::new().context("creating the OpenGL context")?;
     log!("OpenGL: {}", unsafe {
@@ -374,12 +338,6 @@ fn main() -> Result<()> {
 
     // Tab in the SteamVR menu.
     let dash = dashboard::Dashboard::new(APP_KEY, "UTK Calibration", PANEL_PX, PIXELS_PER_POINT)?;
-    // Floating panel shown while calibrating with the menu closed.
-    // ovr_overlay passes these strings straight to C, so they must be NUL-terminated.
-    let world = overlays
-        .create_overlay("utk.calibrate.panel\0", "UTK calibration\0")
-        .map_err(|e| anyhow!("creating the overlay: {e}"))?;
-    overlays.set_width(world, PANEL_WIDTH_M).ok();
 
     // Menu-bar icon. A texture submitted once is not kept for dashboard thumbnails (SteamVR showed
     // a question mark), so render it to a PNG and let SteamVR load the file.
@@ -407,9 +365,6 @@ fn main() -> Result<()> {
     let mut status = status::read();
     let mut last_status = Instant::now();
     let mut last_dets: Vec<Detection> = Vec::new();
-    let mut panel: Option<Matrix3x4> = None;
-    let mut world_visible = false;
-    let mut off_since: Option<Instant> = None;
     let mut last_analysis = Instant::now();
     let mut analysis_pending = false;
     let mut pointer: Vec<egui::Event> = Vec::new();
@@ -417,7 +372,6 @@ fn main() -> Result<()> {
     let period = Duration::from_secs_f64(1.0 / SAMPLE_HZ);
     let mut next = Instant::now();
     let mut tick: u64 = 0;
-    let mut last_active = [false; 3];
     let mut last_dashboard_open = false;
 
     loop {
@@ -516,26 +470,8 @@ fn main() -> Result<()> {
             last_status = Instant::now();
         }
 
-        // Commands: controller buttons (A start, Y show, B cancel/quit) or clicks in the menu tab.
-        let pressed = buttons.poll(&mut input_mngr);
-        if pressed.active != last_active {
-            log!("input active (start, quit, show) = {:?}", pressed.active);
-            last_active = pressed.active;
-        }
-        if pressed.start || pressed.quit || pressed.show {
-            log!(
-                "button: start={} quit={} show={}",
-                pressed.start,
-                pressed.quit,
-                pressed.show
-            );
-        }
-        let cmd = Command {
-            start: pressed.start || clicked.start,
-            show: pressed.show || clicked.show,
-            cancel_or_quit: pressed.quit || clicked.cancel_or_quit,
-        };
-        clicked = Command::default();
+        // Commands: laser-pointer clicks in the menu tab.
+        let cmd = std::mem::take(&mut clicked);
         if cmd.cancel_or_quit {
             if phase.calibrating() || matches!(phase, Phase::Showing(_) | Phase::Saved(_)) {
                 phase = Phase::Idle;
@@ -635,45 +571,7 @@ fn main() -> Result<()> {
                 );
                 last_dashboard_open = dashboard_open;
             }
-            // The floating panel is for calibrating (and its result) with the menu closed.
-            let want_world =
-                (phase.calibrating() || matches!(phase, Phase::Saved(_))) && !dashboard_open;
-            if want_world {
-                let standing = system.get_device_to_absolute_tracking_pose(
-                    ETrackingUniverseOrigin::TrackingUniverseStanding,
-                    0.0,
-                );
-                if standing[0].bPoseIsValid {
-                    let m = standing[0].mDeviceToAbsoluteTracking.m;
-                    // Place the panel when it appears, and again after looking away for a second.
-                    let off = panel.as_ref().map_or(f32::MAX, |p| off_axis_deg(&m, p));
-                    if !world_visible
-                        || off > 50.0
-                            && off_since.is_some_and(|t| t.elapsed() > Duration::from_secs(1))
-                    {
-                        let t = panel_transform(&m, 1.0);
-                        overlays
-                            .set_transform_absolute(
-                                world,
-                                ETrackingUniverseOrigin::TrackingUniverseStanding,
-                                &t,
-                            )
-                            .ok();
-                        panel = Some(t);
-                        off_since = None;
-                    } else if off > 50.0 && off_since.is_none() {
-                        off_since = Some(Instant::now());
-                    } else if off <= 50.0 {
-                        off_since = None;
-                    }
-                }
-            }
-            if want_world != world_visible {
-                overlays.set_visibility(world, want_world).ok();
-                world_visible = want_world;
-            }
-
-            if dash.is_active() || world_visible {
+            if dash.is_active() {
                 let view = View {
                     phase: &phase,
                     current: current.as_ref(),
@@ -681,7 +579,6 @@ fn main() -> Result<()> {
                     devices: &devices,
                     status: status.as_ref(),
                     resident,
-                    in_menu: !world_visible,
                 };
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -704,9 +601,6 @@ fn main() -> Result<()> {
                 overlays
                     .set_image_opengl(OverlayHandle(dash.main), target.gl_name())
                     .ok();
-                if world_visible {
-                    overlays.set_image_opengl(world, target.gl_name()).ok();
-                }
             } else {
                 pointer.clear();
             }
@@ -741,7 +635,6 @@ fn snapshot_png(path: &std::path::Path) -> Result<()> {
         devices: &[],
         status: driver_status.as_ref(),
         resident: true,
-        in_menu: true,
     };
     // Two frames: egui lays text out on the first one.
     for _ in 0..2 {
@@ -890,8 +783,6 @@ struct View<'a> {
     devices: &'a [Option<Device>],
     status: Option<&'a status::Status>,
     resident: bool,
-    /// Shown in the SteamVR menu: controller buttons do not reach us there, so no key hints.
-    in_menu: bool,
 }
 
 impl View<'_> {
@@ -1041,33 +932,24 @@ impl View<'_> {
             }
 
             ui.add_space(8.0);
-            if self.in_menu {
-                ui.horizontal(|ui| {
-                    if self.phase.calibrating() {
-                        if ui.button("Cancel").clicked() {
-                            cmd.cancel_or_quit = true;
-                        }
-                    } else {
-                        if ui.button("Start calibration").clicked() {
-                            cmd.start = true;
-                        }
-                        let show = if matches!(self.phase, Phase::Showing(_)) { "Back" } else { "Current calibration" };
-                        if ui.button(show).clicked() {
-                            cmd.show = true;
-                        }
-                        if !self.resident && ui.button("Quit").clicked() {
-                            cmd.cancel_or_quit = true;
-                        }
+            ui.horizontal(|ui| {
+                if self.phase.calibrating() {
+                    if ui.button("Cancel").clicked() {
+                        cmd.cancel_or_quit = true;
                     }
-                });
-                ui.weak("With the menu closed: A start, Y current calibration, B cancel.");
-            } else {
-                ui.strong(if self.phase.calibrating() {
-                    "B  Cancel"
                 } else {
-                    "A  Calibrate again      Y  Current calibration      B  Close"
-                });
-            }
+                    if ui.button("Start calibration").clicked() {
+                        cmd.start = true;
+                    }
+                    let show = if matches!(self.phase, Phase::Showing(_)) { "Back" } else { "Current calibration" };
+                    if ui.button(show).clicked() {
+                        cmd.show = true;
+                    }
+                    if !self.resident && ui.button("Quit").clicked() {
+                        cmd.cancel_or_quit = true;
+                    }
+                }
+            });
 
             ui.add_space(8.0);
             ui.separator();
