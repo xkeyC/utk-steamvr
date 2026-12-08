@@ -76,8 +76,10 @@ Open the SteamVR menu and pick the "UTK" icon in the bottom bar:
 3. Hold any controller firmly together with any tracker and draw large figure eights while
    turning your wrist. The pair is detected automatically; about 25 s of good motion with enough
    rotation is needed.
-4. If the fit is within 20 mm and 3°, it is saved to `~/.config/utk-steamvr/calibration.json` and
-   the driver applies it within a second; otherwise you are asked to try again.
+4. If the result is repeatable (the run cut into three parts and solved separately agrees within
+   1° and 20 mm) and the fit is within 20 mm, it is saved to
+   `~/.config/utk-steamvr/calibration.json` and the driver applies it within a second; otherwise
+   you are asked to try again.
 
 Everything happens in the menu tab, with the laser pointer: no overlay appears outside the menu, and
 no controller buttons are bound, so games keep all their buttons.

@@ -19,6 +19,7 @@ mod math;
 mod solver;
 mod track;
 
+use math::V3;
 use track::Track;
 
 /// Quaternion (x, y, z, w), the order used in calibration.json.
@@ -75,6 +76,13 @@ pub struct Solution {
     pub rms_mm: f64,
     pub rot_median_deg: f64,
     pub samples: usize,
+    /// Repeatability: the samples are cut into [`SPLIT_PARTS`] consecutive parts, each solved on
+    /// its own; these are the largest differences between the parts' yaw (degrees) and translation
+    /// (mm). Infinite when a part cannot be solved. Unlike the residuals, this measures how well
+    /// X itself is determined: PICO controllers, for example, have ~6° of per-sample rotation
+    /// error, yet their X repeats within a few tenths of a degree.
+    pub split_yaw_deg: f64,
+    pub split_translation_mm: f64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +111,8 @@ pub const READY_HELD_S: f64 = 25.0;
 pub const READY_DIVERSITY: f64 = 0.5;
 /// Minimum synchronized controller samples for [`solve`].
 pub const MIN_SAMPLES: usize = 200;
+/// Number of consecutive parts for [`Solution::split_yaw_deg`].
+pub const SPLIT_PARTS: usize = 3;
 
 /// All controller × tracker pairs, best match first.
 ///
@@ -275,6 +285,60 @@ pub fn solve_with(rec: &Recording, det: &Detection, opt: &SolveOptions) -> Resul
             p.held_seconds
         )));
     }
+    let f = fit(&p, &sel, lag0, opt)?;
+    let s = &f.state;
+    // Repeatability over consecutive parts of the same samples.
+    let n = sel.len() / SPLIT_PARTS;
+    let parts: Vec<Option<(f64, V3)>> = (0..SPLIT_PARTS)
+        .map(|k| {
+            let part = &sel[k * n..if k + 1 == SPLIT_PARTS {
+                sel.len()
+            } else {
+                (k + 1) * n
+            }];
+            fit(&p, part, lag0, opt)
+                .ok()
+                .map(|f| (math::yaw_deg(&f.state.rx), f.state.tx))
+        })
+        .collect();
+    let (mut split_yaw_deg, mut split_translation_mm) = (0.0f64, 0.0f64);
+    for (a, pa) in parts.iter().enumerate() {
+        for pb in &parts[a + 1..] {
+            let (Some((ya, ta)), Some((yb, tb))) = (pa, pb) else {
+                split_yaw_deg = f64::INFINITY;
+                split_translation_mm = f64::INFINITY;
+                continue;
+            };
+            let dy = (ya - yb + 540.0).rem_euclid(360.0) - 180.0;
+            split_yaw_deg = split_yaw_deg.max(dy.abs());
+            split_translation_mm = split_translation_mm.max((ta - tb).norm() * 1000.0);
+        }
+    }
+    let d = &f.data;
+    let (rms_mm, rot_median_deg) = (f.rms_mm, f.rot_median_deg);
+    Ok(Solution {
+        controller: det.controller.clone(),
+        tracker: det.tracker.clone(),
+        rotation: math::mat_to_quat(&s.rx),
+        translation: s.tx.into(),
+        lag_ms: s.lag * 1000.0,
+        rms_mm,
+        rot_median_deg,
+        samples: d.tc.len(),
+        split_yaw_deg,
+        split_translation_mm,
+    })
+}
+
+struct Fit<'a> {
+    data: solver::Data<'a>,
+    state: solver::State,
+    rms_mm: f64,
+    rot_median_deg: f64,
+}
+
+/// Solves X on the controller samples `sel` (indices into `p.ctrl`).
+fn fit<'a>(p: &'a Pair, sel: &[usize], lag0: f64, opt: &SolveOptions) -> Result<Fit<'a>, Error> {
     let d = solver::Data::new(
         &p.trk,
         sel.iter().map(|&i| p.ctrl.t[i]).collect(),
@@ -299,15 +363,11 @@ pub fn solve_with(rec: &Recording, det: &Detection, opt: &SolveOptions) -> Resul
             s.lag * 1000.0
         )));
     }
-    Ok(Solution {
-        controller: det.controller.clone(),
-        tracker: det.tracker.clone(),
-        rotation: math::mat_to_quat(&s.rx),
-        translation: s.tx.into(),
-        lag_ms: s.lag * 1000.0,
+    Ok(Fit {
+        data: d,
+        state: s,
         rms_mm,
         rot_median_deg,
-        samples: d.tc.len(),
     })
 }
 
@@ -316,12 +376,15 @@ pub fn yaw_deg(q: &Quat) -> f64 {
     math::yaw_deg(&math::quat_to_mat(q))
 }
 
-/// Loads a `utk record --steamvr` JSON Lines file: tracker poses (`src: "vut"`, timestamp `ts`,
-/// re-timed with [`retime_batches`]) and valid SteamVR controller poses (`t`). Keys are serials.
+/// Loads a JSON Lines recording: valid SteamVR controller poses (`src: "steamvr"`, timestamp
+/// `t`), and tracker poses either from `utk record --steamvr` (`src: "vut"`, timestamp `ts`,
+/// re-timed with [`retime_batches`]) or from [`save_jsonl`] (`src: "map"`, timestamp `t`, already
+/// in the tracker map frame and timed). Keys are serials.
 pub fn load_jsonl(path: impl AsRef<std::path::Path>) -> std::io::Result<Recording> {
     use std::io::BufRead;
     let f = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut rec = Recording::default();
+    let mut batched = std::collections::BTreeSet::new();
     let arr = |v: &serde_json::Value| -> Option<Vec<f64>> {
         v.as_array()?.iter().map(|x| x.as_f64()).collect()
     };
@@ -338,7 +401,11 @@ pub fn load_jsonl(path: impl AsRef<std::path::Path>) -> std::io::Result<Recordin
         }
         let serial = r["serial"].as_str().unwrap_or_default().to_owned();
         let (map, t) = match r["src"].as_str() {
-            Some("vut") => (&mut rec.trackers, r["ts"].as_i64()),
+            Some("vut") => {
+                batched.insert(serial.clone());
+                (&mut rec.trackers, r["ts"].as_i64())
+            }
+            Some("map") => (&mut rec.trackers, r["t"].as_i64()),
             Some("steamvr")
                 if r["class"] == "controller"
                     && r["valid"] == true
@@ -358,11 +425,35 @@ pub fn load_jsonl(path: impl AsRef<std::path::Path>) -> std::io::Result<Recordin
     for v in rec.controllers.values_mut() {
         v.sort_by_key(|s| s.t_ns);
     }
-    for v in rec.trackers.values_mut() {
+    for (serial, v) in rec.trackers.iter_mut() {
         v.sort_by_key(|s| s.t_ns);
-        retime_batches(v);
+        if batched.contains(serial) {
+            retime_batches(v);
+        }
     }
     Ok(rec)
+}
+
+/// Writes `rec` as JSON Lines that [`load_jsonl`] reads back unchanged (trackers as `src: "map"`).
+pub fn save_jsonl(rec: &Recording, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for (serial, v) in &rec.controllers {
+        for s in v {
+            let line = serde_json::json!({
+                "src": "steamvr", "class": "controller", "valid": true, "result": 200,
+                "serial": serial, "t": s.t_ns, "p": s.pos, "q": s.rot,
+            });
+            writeln!(f, "{line}")?;
+        }
+    }
+    for (serial, v) in &rec.trackers {
+        for s in v {
+            let line = serde_json::json!({ "src": "map", "serial": serial, "t": s.t_ns, "p": s.pos, "q": s.rot });
+            writeln!(f, "{line}")?;
+        }
+    }
+    f.flush()
 }
 
 impl Solution {
@@ -377,6 +468,8 @@ impl Solution {
             "lag_ms": self.lag_ms,
             "rms_mm": self.rms_mm,
             "rot_median_deg": self.rot_median_deg,
+            "split_yaw_deg": self.split_yaw_deg,
+            "split_translation_mm": self.split_translation_mm,
             "created_unix": created_unix,
         })
     }

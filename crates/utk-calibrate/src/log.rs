@@ -6,14 +6,18 @@ use std::sync::Mutex;
 
 static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
-pub fn init() {
-    let dir = std::env::var_os("XDG_STATE_HOME")
+/// `$XDG_STATE_HOME/utk-steamvr`.
+pub fn state_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
         })
-        .map(|d| d.join("utk-steamvr"));
-    if let Some(dir) = dir {
+        .map(|d| d.join("utk-steamvr"))
+}
+
+pub fn init() {
+    if let Some(dir) = state_dir() {
         let _ = std::fs::create_dir_all(&dir);
         *FILE.lock().unwrap() = std::fs::File::create(dir.join("calibrate.log")).ok();
     }

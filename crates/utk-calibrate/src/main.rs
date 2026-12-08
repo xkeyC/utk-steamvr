@@ -46,9 +46,30 @@ const PIXELS_PER_POINT: f32 = 1.6;
 const SAMPLE_HZ: f64 = 90.0;
 /// Keep this much history for detection and solving.
 const KEEP_NS: i64 = 90_000_000_000;
-/// Accept a solution only if it is at least this good.
+/// Accept a solution only if it is at least this good. The main test is repeatability (the parts
+/// of the run solved separately agree); the residual limits only catch fits that went wrong, and
+/// the rotation one is loose because PICO controllers show ~6° per sample with a sound result.
 const MAX_RMS_MM: f64 = 20.0;
-const MAX_ROT_DEG: f64 = 3.0;
+const MAX_ROT_DEG: f64 = 8.0;
+const MAX_SPLIT_YAW_DEG: f64 = 1.0;
+const MAX_SPLIT_MM: f64 = 20.0;
+
+/// Why `sol` is not good enough, as a message for the panel; None if it is.
+fn rejection(sol: &Solution) -> Option<String> {
+    if sol.split_yaw_deg > MAX_SPLIT_YAW_DEG || sol.split_translation_mm > MAX_SPLIT_MM {
+        Some(format!(
+            "Not repeatable enough (parts differ by {:.1}°, {:.0} mm). Hold the pair tighter and draw again.",
+            sol.split_yaw_deg, sol.split_translation_mm
+        ))
+    } else if sol.rms_mm > MAX_RMS_MM || sol.rot_median_deg > MAX_ROT_DEG {
+        Some(format!(
+            "Not accurate enough ({:.1} mm, {:.1}°). Hold the pair tighter and draw again.",
+            sol.rms_mm, sol.rot_median_deg
+        ))
+    } else {
+        None
+    }
+}
 const VREVENT_QUIT: u32 = 700;
 
 #[derive(Debug, Clone)]
@@ -155,11 +176,60 @@ fn worker(jobs: mpsc::Receiver<Job>, results: mpsc::Sender<JobResult>) {
                 let prog = accept(&dets).map(|d| utk_calib::progress(&rec, &d));
                 JobResult::Analyzed(dets, prog)
             }
-            Job::Solve(rec, det) => JobResult::Solved(utk_calib::solve(&rec, &det)),
+            Job::Solve(rec, det) => {
+                let res = utk_calib::solve(&rec, &det);
+                match &res {
+                    Ok(s) => log!(
+                        "solved {} + {}: {:.1} mm, {:.1}°, lag {:.1} ms, {} samples, parts differ by {:.2}° / {:.1} mm",
+                        s.tracker,
+                        s.controller,
+                        s.rms_mm,
+                        s.rot_median_deg,
+                        s.lag_ms,
+                        s.samples,
+                        s.split_yaw_deg,
+                        s.split_translation_mm
+                    ),
+                    Err(e) => log!("solve failed for {} + {}: {e}", det.tracker, det.controller),
+                }
+                save_attempt(&rec);
+                JobResult::Solved(res)
+            }
         };
         if results.send(out).is_err() {
             return;
         }
+    }
+}
+
+/// Keeps the data of the last few solve attempts in `$XDG_STATE_HOME/utk-steamvr/attempts/` for
+/// offline analysis (`cargo run -p utk-calib --example replay -- <file>`).
+fn save_attempt(rec: &Recording) {
+    const KEEP: usize = 5;
+    let Some(dir) = log::state_dir().map(|d| d.join("attempts")) else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let path = dir.join(format!("{now}.jsonl"));
+    match utk_calib::save_jsonl(rec, &path) {
+        Ok(()) => log!("saved attempt to {}", path.display()),
+        Err(e) => log!("saving attempt to {}: {e}", path.display()),
+    }
+    let mut old: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    old.sort();
+    for p in old.iter().take(old.len().saturating_sub(KEEP)) {
+        std::fs::remove_file(p).ok();
     }
 }
 
@@ -424,6 +494,13 @@ fn main() -> Result<()> {
                     }
                     _ => continue,
                 };
+                if let Some(d) = &devices[i] {
+                    log!(
+                        "device {i}: {} ({})",
+                        d.serial,
+                        d.role.unwrap_or("utk tracker")
+                    );
+                }
             }
             let Some(d) = &devices[i] else { continue };
             if !pose.bPoseIsValid
@@ -501,21 +578,44 @@ fn main() -> Result<()> {
                     last_dets = dets;
                     match (&phase, accepted) {
                         (Phase::Waiting | Phase::Collecting(..), Some(det)) => {
-                            if prog.as_ref().is_some_and(|p| p.ready) {
+                            if !matches!(&phase, Phase::Collecting(d, _) if d.controller == det.controller && d.tracker == det.tracker)
+                            {
+                                log!(
+                                    "pair {} + {}: corr {:.2}, lag {:.0} ms",
+                                    det.tracker,
+                                    det.controller,
+                                    det.correlation,
+                                    det.lag_ms
+                                );
+                            }
+                            if let Some(p) = prog.as_ref().filter(|p| p.ready) {
+                                log!(
+                                    "ready: {:.0} s held, rotation diversity {:.2}",
+                                    p.held_seconds,
+                                    p.rotation_diversity
+                                );
                                 job_tx.send(Job::Solve(rec.clone(), det.clone())).ok();
                                 phase = Phase::Solving(det);
                             } else {
                                 phase = Phase::Collecting(det, prog);
                             }
                         }
-                        (Phase::Collecting(..), None) => phase = Phase::Waiting,
+                        (Phase::Collecting(..), None) => {
+                            log!(
+                                "pair lost; best now {:?}",
+                                last_dets.first().map(|d| (
+                                    &d.tracker,
+                                    &d.controller,
+                                    d.correlation
+                                ))
+                            );
+                            phase = Phase::Waiting;
+                        }
                         _ => {}
                     }
                 }
                 JobResult::Solved(_) if !matches!(phase, Phase::Solving(_)) => {}
-                JobResult::Solved(Ok(sol))
-                    if sol.rms_mm <= MAX_RMS_MM && sol.rot_median_deg <= MAX_ROT_DEG =>
-                {
+                JobResult::Solved(Ok(sol)) if rejection(&sol).is_none() => {
                     phase = match save(&sol) {
                         Ok(_) => {
                             current = read_calibration();
@@ -528,13 +628,9 @@ fn main() -> Result<()> {
                     };
                 }
                 JobResult::Solved(Ok(sol)) => {
-                    phase = Phase::Rejected(
-                        format!(
-                            "Not accurate enough ({:.1} mm, {:.1}°). Hold the pair tighter and draw again.",
-                            sol.rms_mm, sol.rot_median_deg
-                        ),
-                        Instant::now(),
-                    );
+                    let msg = rejection(&sol).unwrap_or_default();
+                    log!("rejected: {msg}");
+                    phase = Phase::Rejected(msg, Instant::now());
                     rec = Recording::default();
                 }
                 JobResult::Solved(Err(e)) => {

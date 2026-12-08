@@ -26,11 +26,18 @@ fn ctrl_pose(t: f64) -> (V3, M3) {
     (p, *Rotation3::from_scaled_axis(v).matrix())
 }
 
-#[test]
-fn recovers_known_calibration() {
-    let yaw = 1.234;
+const YAW: f64 = 1.234;
+
+fn tx() -> V3 {
+    V3::new(1.3, 1.1, -0.4)
+}
+
+/// Synthetic recording; with `jump_at` (seconds), the tracker's map frame jumps at that time
+/// (relocalization: 3° of yaw and 5 cm), so no single X fits the whole run.
+fn recording(jump_at: Option<f64>) -> Recording {
+    let yaw = YAW;
     let rx = *Rotation3::from_axis_angle(&V3::y_axis(), yaw).matrix();
-    let tx = V3::new(1.3, 1.1, -0.4);
+    let tx = tx();
     let ry = *Rotation3::from_scaled_axis(V3::new(0.4, -0.8, 0.3)).matrix();
     let y = V3::new(-0.08, 0.08, 0.04);
     let lag = -0.006; // C(t) = X T(t + lag) Y
@@ -63,7 +70,9 @@ fn recovers_known_calibration() {
 
     // Tracker: true sample times at 122 Hz, delivered in 50 ms batches whose poses are all
     // stamped (µs apart) with the time of the batch's newest pose.
-    let (rxi, ryi) = (rx.transpose(), ry.transpose());
+    let jump_r = *Rotation3::from_axis_angle(&V3::y_axis(), 3f64.to_radians()).matrix();
+    let jump_t = V3::new(0.05, 0.0, 0.0);
+    let rxi = rx.transpose();
     let mut trk = Vec::new();
     let mut decoy = Vec::new();
     let n = (dur * 122.0) as i64;
@@ -73,8 +82,13 @@ fn recovers_known_calibration() {
         let last = (i..n).take_while(|&j| batch(j) == batch(i)).last().unwrap();
         // T(tau) = X^-1 C(tau - lag) Y^-1
         let (pc, rc) = ctrl_pose(tau - lag);
-        let rt = rxi * rc * ryi;
+        let rt = rxi * rc * ry.transpose();
         let pt = rxi * (pc - tx) - rt * y;
+        let (rt, pt) = if jump_at.is_some_and(|j| tau >= j) {
+            (jump_r * rt, jump_r * pt + jump_t)
+        } else {
+            (rt, pt)
+        };
         let stamp = (last as f64 / 122.0 * 1e9) as i64 + 1_000_000_000 - (last - i) * 1000;
         trk.push(Sample {
             t_ns: stamp,
@@ -93,7 +107,13 @@ fn recovers_known_calibration() {
     retime_batches(&mut decoy);
     rec.trackers.insert("trk".into(), trk);
     rec.trackers.insert("decoy".into(), decoy);
+    rec
+}
 
+#[test]
+fn recovers_known_calibration() {
+    let (yaw, tx, lag) = (YAW, tx(), -0.006);
+    let rec = recording(None);
     let dets = detect(&rec);
     let best = &dets[0];
     assert_eq!(
@@ -114,5 +134,22 @@ fn recovers_known_calibration() {
         sol.lag_ms
     );
     assert!(sol.rms_mm < 2.0, "{sol:?}");
+    assert!(
+        sol.split_yaw_deg < 0.2 && sol.split_translation_mm < 3.0,
+        "{sol:?}"
+    );
     eprintln!("{sol:?} yaw err {dyaw:.4} deg, t err {:.2} mm", dt * 1000.0);
+}
+
+#[test]
+fn map_jump_is_not_repeatable() {
+    // The jump falls inside the middle of the three parts.
+    let rec = recording(Some(17.0));
+    let best = &detect(&rec)[0];
+    let sol = solve(&rec, best).unwrap();
+    eprintln!("{sol:?}");
+    assert!(
+        sol.split_yaw_deg > 1.0 || sol.split_translation_mm > 20.0,
+        "{sol:?}"
+    );
 }
