@@ -35,10 +35,16 @@
         # at runtime instead.
         RUSTFLAGS = "-C link-arg=-Wl,-rpath,${lib.makeLibraryPath [ pkgs.openvr ]}";
         # SteamVR's vrclient.so needs libGL / libEGL / libuuid, which are not on the NixOS host's
-        # default paths (dlopen fails as VRInitError_Init_VRClientDLLNotFound). crates/utk-cli/build.rs
-        # links them into the `utk` binary only, so vrclient.so reuses them by soname. The driver
-        # runs inside vrserver and must not pull them in.
-        UTK_VRCLIENT_LIB_DIRS = lib.makeLibraryPath [ pkgs.libglvnd pkgs.util-linux.lib ];
+        # default paths (dlopen fails as VRInitError_Init_VRClientDLLNotFound), and libvulkan to hand
+        # overlay textures to the compositor (without it: "Failed to load libvulkan" in
+        # vrclient_utk-calibrate.txt and a blank SteamVR menu tab). crates/utk-cli/build.rs and
+        # crates/utk-calibrate/build.rs link them into those binaries only, so vrclient.so reuses
+        # them by soname. The driver runs inside vrserver and must not pull them in.
+        UTK_VRCLIENT_LIB_DIRS = lib.makeLibraryPath [
+          pkgs.libglvnd
+          pkgs.util-linux.lib
+          pkgs.vulkan-loader
+        ];
         # The driver links HTC's direct tracker SDK (crates/utk-driver/sdk has the header).
         VUT_SDK_LIB_DIR = "${vutSdk}/lib";
         # The driver's C++ layer needs openvr_driver.h.
