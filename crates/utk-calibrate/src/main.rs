@@ -47,9 +47,11 @@ const SAMPLE_HZ: f64 = 90.0;
 /// Keep this much history for detection and solving.
 const KEEP_NS: i64 = 90_000_000_000;
 /// Accept a solution only if it is at least this good. The main test is repeatability (the parts
-/// of the run solved separately agree); the residual limits only catch fits that went wrong, and
-/// the rotation one is loose because PICO controllers show ~6° per sample with a sound result.
-const MAX_RMS_MM: f64 = 20.0;
+/// of the run solved separately agree); the residual limits only catch fits that went wrong. Both
+/// are loose because PICO controller poses are predicted 30-60 ms ahead: the prediction error
+/// (~½·a·t², ~30 mm at 55 ms during figure eights) sets the residual floor while X still repeats
+/// within ~0.5° / 10 mm.
+const MAX_RMS_MM: f64 = 40.0;
 const MAX_ROT_DEG: f64 = 8.0;
 const MAX_SPLIT_YAW_DEG: f64 = 1.0;
 const MAX_SPLIT_MM: f64 = 20.0;

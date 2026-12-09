@@ -77,7 +77,7 @@ Open the SteamVR menu and pick the "UTK" icon in the bottom bar:
    turning your wrist. The pair is detected automatically; about 25 s of good motion with enough
    rotation is needed.
 4. If the result is repeatable (the run cut into three parts and solved separately agrees within
-   1° and 20 mm) and the fit is within 20 mm, it is saved to
+   1° and 20 mm) and the fit is within 40 mm, it is saved to
    `~/.config/utk-steamvr/calibration.json` and the driver applies it within a second; otherwise
    you are asked to try again.
 
