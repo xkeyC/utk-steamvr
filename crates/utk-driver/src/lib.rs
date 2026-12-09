@@ -124,6 +124,48 @@ struct Tracker {
     /// Updates counted for the status file's rate.
     updates: u32,
     rate_hz: f64,
+    frozen: FrozenCheck,
+    /// Last flags written to the log, and when (CLOCK_MONOTONIC ns).
+    logged_flags: Option<(u32, i64)>,
+}
+
+/// Detects a position that stops updating while the rotation keeps changing. Seen in the wild
+/// with state Ready and no RotationOnly flag: the location stayed bit-for-bit the same for
+/// minutes while the tracker was being turned, until the tracker server restarted.
+#[derive(Default)]
+struct FrozenCheck {
+    /// SDK location (exact bits) and the time and rotation when it last changed.
+    anchor: Option<([f32; 3], i64, [f64; 4])>,
+    frozen: bool,
+}
+
+/// The position counts as frozen after this long without any change...
+const FROZEN_NS: i64 = 500_000_000;
+/// ...while the rotation turned by more than this (radians).
+const FROZEN_MIN_TURN: f64 = 0.1;
+
+impl FrozenCheck {
+    /// Feeds one SDK sample; returns whether the position is frozen.
+    fn update(&mut self, location: [f32; 3], t_ns: i64, rot: [f64; 4]) -> bool {
+        match self.anchor {
+            Some((loc, since, rot0)) if loc == location => {
+                if t_ns - since >= FROZEN_NS && rotation_angle(rot0, rot) > FROZEN_MIN_TURN {
+                    self.frozen = true;
+                }
+            }
+            _ => {
+                self.anchor = Some((location, t_ns, rot));
+                self.frozen = false;
+            }
+        }
+        self.frozen
+    }
+}
+
+/// Angle (radians) between two unit quaternions (w, x, y, z).
+fn rotation_angle(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dot = a.iter().zip(&b).map(|(x, y)| x * y).sum::<f64>().abs();
+    2.0 * dot.min(1.0).acos()
 }
 
 #[derive(Default)]
@@ -244,7 +286,7 @@ fn write_status(shared: &Mutex<Shared>) {
                 present: t.present,
                 state: state_name(t.state),
                 host: t.flags & FLAG_HOST != 0,
-                rotation_only: t.flags & FLAG_ROTATION_ONLY != 0,
+                rotation_only: t.flags & FLAG_ROTATION_ONLY != 0 || t.frozen.frozen,
                 setup_required: t.flags & FLAG_SETUP_REQUIRED != 0,
                 stable: t.flags & FLAG_POSE_STABLE != 0,
                 battery: t.battery,
@@ -402,6 +444,7 @@ fn fill_pose(s: &Shared, serial: &str, out: &mut UtkPose) -> bool {
     out.valid = out.connected
         && t.state == STATE_READY
         && t.flags & (FLAG_ROTATION_ONLY | FLAG_SETUP_REQUIRED) == 0
+        && !t.frozen.frozen
         && age_ns < STALE_NS;
     out.age_s = age_ns as f64 / 1e9;
     out.vel = [0.0; 3];
@@ -566,6 +609,31 @@ pub unsafe extern "C" fn utk_sdk_update(sample: *const UtkSdkSample) {
             pos,
             rot,
         };
+        let was_frozen = t.frozen.frozen;
+        if t.frozen.update(d.location, sample.t_ns, rot) != was_frozen {
+            log(format!(
+                "tracker {} {}",
+                t.serial,
+                if was_frozen {
+                    "position updates again"
+                } else {
+                    "position stopped updating while turning: reported as lost tracking"
+                }
+            ));
+        }
+        // Flags other than "still" change rarely; log them (at most once a second) so
+        // problems like the one above can be matched with what the SDK said.
+        let flags = d.flags & !FLAG_POSE_STABLE;
+        if t.logged_flags
+            .is_none_or(|(f, at)| f != flags && now - at >= 1_000_000_000)
+        {
+            log(format!(
+                "tracker {} flags {flags:#04x}, state {}",
+                t.serial,
+                state_name(d.state)
+            ));
+            t.logged_flags = Some((flags, now));
+        }
         if d.flags & FLAG_POSE_STABLE != 0 {
             t.held.get_or_insert((pos, rot));
         } else {
@@ -654,6 +722,38 @@ mod tests {
         assert_eq!(isaac_to_openvr([0.0, 0.0, 1.0]), [0.0, 1.0, 0.0]); // Z up -> Y up
         assert_eq!(isaac_to_openvr([1.0, 0.0, 0.0]), [-0.0, 0.0, -1.0]); // forward -> -Z
         assert_eq!(isaac_to_openvr([0.0, 1.0, 0.0]), [-1.0, 0.0, -0.0]); // left -> -X
+    }
+
+    fn yaw(rad: f64) -> [f64; 4] {
+        let (s, c) = (0.5 * rad).sin_cos();
+        [c, 0.0, s, 0.0]
+    }
+
+    #[test]
+    fn frozen_position_while_turning() {
+        let mut f = FrozenCheck::default();
+        let loc = [0.1f32, 0.2, 0.3];
+        // Same location for 0.4 s while turning: not yet.
+        for i in 0..50 {
+            assert!(!f.update(loc, i * 8_000_000, yaw(i as f64 * 0.01)));
+        }
+        // Past 0.5 s and 0.1 rad: frozen.
+        let mut frozen = false;
+        for i in 50..80 {
+            frozen = f.update(loc, i * 8_000_000, yaw(i as f64 * 0.01));
+        }
+        assert!(frozen);
+        // The location moves again: cleared at once.
+        assert!(!f.update([0.1, 0.2, 0.31], 80 * 8_000_000, yaw(0.8)));
+    }
+
+    #[test]
+    fn still_tracker_is_not_frozen() {
+        // Same location, same rotation (lying on a table): not frozen.
+        let mut f = FrozenCheck::default();
+        for i in 0..500 {
+            assert!(!f.update([0.1, 0.2, 0.3], i * 8_000_000, yaw(0.3)));
+        }
     }
 
     #[test]
